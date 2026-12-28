@@ -76,8 +76,12 @@ class _ListenButtonState extends State<ListenButton> {
 
       final streamed = await req.send().timeout(const Duration(seconds: 40));
       final body = await streamed.stream.bytesToString();
-      final json = jsonDecode(body) as Map<String, dynamic>;
+      if (streamed.statusCode != 200) {
+        _finish('Server error ${streamed.statusCode}');
+        return;
+      }
 
+      final json = jsonDecode(body) as Map<String, dynamic>;
       final foundCount = json['found_count'] ?? 0;
       if (foundCount > 0) {
         _finish('Found $foundCount/3 songs! Check all 3 tabs.');
@@ -85,7 +89,7 @@ class _ListenButtonState extends State<ListenButton> {
         _finish('No matches found. Hold closer to the radio!');
       }
     } catch (e) {
-      _finish('No internet or server waking up. Try again.');
+      _finish('Error: ${e.runtimeType}');
     } finally {
       try {
         File(recordedPath).deleteSync();
