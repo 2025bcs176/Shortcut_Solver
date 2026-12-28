@@ -7,13 +7,13 @@ class SongCandidate {
   final String id;
   final String title;
   final String artist;
-  final String source; // 'local_fp' | 'shazamio' | 'acrcloud' | 'human'
+  final String source;
   final int? confidence;
   final int upvotes;
   final int downvotes;
   final int score;
   final String submittedBy;
-  final int myVote; // -1, 0, 1
+  final int myVote;
 
   const SongCandidate({
     required this.id,
@@ -104,16 +104,21 @@ class HiveMindRoomState {
 
 class HiveMindSocket extends ChangeNotifier {
   final String wsUrl;
+  final String httpBaseUrl;
   final String clientId;
   final String roomId;
 
   WebSocketChannel? _channel;
   StreamSubscription? _sub;
+  Timer? _reconnectTimer;
+  bool _disposed = false;
   bool connected = false;
+  String? lastError;
   late HiveMindRoomState state;
 
   HiveMindSocket({
     required this.wsUrl,
+    required this.httpBaseUrl,
     required this.clientId,
     required this.roomId,
   }) {
@@ -121,29 +126,51 @@ class HiveMindSocket extends ChangeNotifier {
   }
 
   void connect() {
-    _channel = WebSocketChannel.connect(
-      Uri.parse('$wsUrl/$roomId?client_id=$clientId'),
-    );
-    connected = true;
-    notifyListeners();
+    if (_disposed) return;
+    _reconnectTimer?.cancel();
+    _sub?.cancel();
+    _channel?.sink.close();
 
-    _sub = _channel!.stream.listen(
-      (event) {
-        final data = jsonDecode(event as String) as Map<String, dynamic>;
-        if (data['type'] == 'room_state') {
-          state = HiveMindRoomState.fromJson(data);
+    try {
+      _channel = WebSocketChannel.connect(
+        Uri.parse('$wsUrl/$roomId?client_id=$clientId'),
+      );
+      lastError = null;
+
+      _sub = _channel!.stream.listen(
+        (event) {
+          connected = true;
+          lastError = null;
+          final data = jsonDecode(event as String) as Map<String, dynamic>;
+          if (data['type'] == 'room_state') {
+            state = HiveMindRoomState.fromJson(data);
+          }
           notifyListeners();
-        }
-      },
-      onDone: () {
-        connected = false;
-        notifyListeners();
-      },
-      onError: (_) {
-        connected = false;
-        notifyListeners();
-      },
-    );
+        },
+        onDone: () {
+          connected = false;
+          notifyListeners();
+          _scheduleReconnect();
+        },
+        onError: (err) {
+          connected = false;
+          lastError = 'Reconnecting...';
+          notifyListeners();
+          _scheduleReconnect();
+        },
+      );
+    } catch (e) {
+      connected = false;
+      lastError = 'Offline - retrying';
+      notifyListeners();
+      _scheduleReconnect();
+    }
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed) return;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(const Duration(seconds: 3), connect);
   }
 
   void sendVote(int slotIndex, String candidateId, int direction) {
@@ -169,6 +196,8 @@ class HiveMindSocket extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _reconnectTimer?.cancel();
     _sub?.cancel();
     _channel?.sink.close();
     super.dispose();

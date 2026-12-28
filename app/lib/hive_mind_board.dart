@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'hive_mind_models.dart';
+import 'listen_button.dart';
 
 class HiveMindBoard extends StatefulWidget {
   final HiveMindSocket socket;
@@ -133,7 +134,9 @@ class _HiveMindBoardState extends State<HiveMindBoard> {
                 ),
                 const SizedBox(width: 6),
                 Text(
-                  '${state.listenerCount} live',
+                  widget.socket.connected
+                      ? '${state.listenerCount} live'
+                      : (widget.socket.lastError ?? '0 live'),
                   style: const TextStyle(fontSize: 13),
                 ),
               ],
@@ -198,11 +201,22 @@ class _HiveMindBoardState extends State<HiveMindBoard> {
               }),
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: SizedBox(
+              width: double.infinity,
+              child: ListenButton(
+                httpBaseUrl: widget.socket.httpBaseUrl,
+                roomId: widget.socket.roomId,
+                slotIndex: _selectedSlot,
+              ),
+            ),
+          ),
           Expanded(
             child: slot.candidates.isEmpty
                 ? const Center(
                     child: Text(
-                      'No guesses yet for this slot.\nRun Solve or post the first track!',
+                      'Tap LISTEN & SOLVE above when the radio\nplays the clip, or post a guess below.',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Colors.white54),
                     ),

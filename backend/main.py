@@ -1,15 +1,16 @@
 import asyncio
 import io
-import numpy as np
 import librosa
-from scipy.signal import butter, sosfilt
-from fastapi import FastAPI, UploadFile, File, Query
+import numpy as np
+import soundfile as sf
+from fastapi import FastAPI, File, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from scipy.signal import butter, sosfilt
+from shazamio import Shazam
 
 from hive_mind_ws import router as hive_mind_router, seed_ai_match
 
 app = FastAPI(title="Shortcut Solver API")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -17,11 +18,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
 app.include_router(hive_mind_router)
 
-# Pre-compute bandpass filter once at startup (150Hz - 4000Hz for 16kHz audio)
 SOS_FILTER = butter(4, [150, 4000], btype="bandpass", fs=16000, output="sos")
+shazam = Shazam()
 
 
 def fast_preprocess(y: np.ndarray, sr: int = 16000) -> np.ndarray:
@@ -40,12 +40,26 @@ def time_stretch_fast(y: np.ndarray, rate: float) -> np.ndarray:
     return y[indices]
 
 
-async def query_recognizer(audio_bytes: bytes, label: str) -> dict | None:
-    """
-    Placeholder for ACRCloud / ShazamIO / local SQLite fingerprint lookup.
-    Return format: {"title": str, "artist": str, "source": str, "confidence": int, "variant": str}
-    """
-    await asyncio.sleep(0.05)
+def to_wav_bytes(y: np.ndarray, sr: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    sf.write(buf, y, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+async def query_shazam(wav_bytes: bytes, label: str) -> dict | None:
+    try:
+        out = await shazam.recognize(wav_bytes)
+        track = out.get("track")
+        if track:
+            return {
+                "title": track.get("title", "Unknown"),
+                "artist": track.get("subtitle", "Unknown"),
+                "source": "shazamio",
+                "confidence": 90,
+                "variant": label,
+            }
+    except Exception:
+        pass
     return None
 
 
@@ -65,35 +79,33 @@ async def solve_shortcut(
     y_clean = fast_preprocess(y, sr)
 
     variants = {
-        "normal_1.0x": time_stretch_fast(y_clean, 1.0),
-        "slowed_0.85x": time_stretch_fast(y_clean, 0.85),
-        "fast_1.15x": time_stretch_fast(y_clean, 1.15),
+        "normal_1.0x": to_wav_bytes(time_stretch_fast(y_clean, 1.0), sr),
+        "slowed_0.85x": to_wav_bytes(time_stretch_fast(y_clean, 0.85), sr),
+        "fast_1.15x": to_wav_bytes(time_stretch_fast(y_clean, 1.15), sr),
     }
 
     tasks = [
-        asyncio.create_task(query_recognizer(v.tobytes(), name))
-        for name, v in variants.items()
+        asyncio.create_task(query_shazam(wav, name))
+        for name, wav in variants.items()
     ]
 
     best_match = None
     for coro in asyncio.as_completed(tasks):
         result = await coro
-        if result and result.get("confidence", 0) >= 80:
+        if result:
             best_match = result
             for t in tasks:
                 t.cancel()
             break
-        elif result and (not best_match or result["confidence"] > best_match["confidence"]):
-            best_match = result
 
-    if best_match and best_match.get("confidence", 0) >= 70:
+    if best_match:
         await seed_ai_match(
             room_id=room_id,
             slot_index=slot_index,
             title=best_match["title"],
             artist=best_match["artist"],
-            source=best_match.get("source", "shazamio"),
-            confidence=int(best_match["confidence"]),
+            source=best_match["source"],
+            confidence=best_match["confidence"],
         )
 
     return {"match": best_match, "status": "ok" if best_match else "no_match"}

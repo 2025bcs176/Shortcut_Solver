@@ -16,7 +16,6 @@ class Candidate:
     source: str = "human"  # 'local_fp' | 'shazamio' | 'acrcloud' | 'human'
     confidence: Optional[int] = None
     submitted_by: str = "anon"
-    # client_id -> 1 (upvote) or -1 (downvote)
     votes: Dict[str, int] = field(default_factory=dict)
 
     @property
@@ -89,7 +88,6 @@ class HiveMindRoom:
         self.slots: List[SongSlot] = [
             SongSlot(slot_index=i, label=f"Song {i + 1}") for i in range(3)
         ]
-        # WebSocket -> client_id
         self.connections: Dict[WebSocket, Optional[str]] = {}
         self.updated_at: int = int(time.time())
 

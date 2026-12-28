@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-
 import 'hive_mind_models.dart';
 import 'hive_mind_board.dart';
 
@@ -11,8 +10,8 @@ class ShortcutSolverApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final socket = HiveMindSocket(
-      // Replace with your laptop's LAN IP (or 10.0.2.2 for Android emulator)
-      wsUrl: 'ws://192.168.100.20:8000/ws/room',
+      wsUrl: 'wss://shortcut-solver.onrender.com/ws/room',
+      httpBaseUrl: 'https://shortcut-solver.onrender.com',
       clientId: 'pixel5_david',
       roomId: 'kiis_shortcut_live',
     );
