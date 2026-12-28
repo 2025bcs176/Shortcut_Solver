@@ -52,6 +52,24 @@ async def query_shazam(wav_bytes: bytes, label: str = "raw") -> tuple[dict | Non
         return None, err
 
 
+def make_sliding_windows(y: np.ndarray, sr: int, win_sec: float = 2.2) -> list[tuple[str, np.ndarray]]:
+    """Create 4 overlapping 2.2s sliding windows across a ~6s recording to avoid crossing splices."""
+    n = len(y)
+    win_len = int(sr * win_sec)
+    if n <= win_len:
+        return [("0.0-end", y)]
+
+    # 4 evenly spaced start positions covering start to end
+    max_start = n - win_len
+    starts = [int(max_start * i / 3) for i in range(4)]
+    windows = []
+    for i, s in enumerate(starts):
+        e = min(n, s + win_len)
+        label = f"w{i+1}_{s/sr:.1f}-{e/sr:.1f}s"
+        windows.append((label, y[s:e]))
+    return windows
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -92,61 +110,71 @@ async def solve_all_shortcut(
     file: UploadFile = File(...),
     room_id: str = Query(default="kiis_shortcut_live"),
 ):
-    """Split audio into 3 overlapping windows (0-50%, 25-75%, 50-100%) and send raw WAV to Shazam."""
+    """Sweep 4 tighter 2.2s sliding windows in parallel, deduplicate matches, and fill Songs 1-3 in order."""
     raw_bytes = await file.read()
     y, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
     if y.ndim > 1:
         y = y.mean(axis=1)
 
-    n = len(y)
-    windows = [
-        ("0-50%", y[: int(n * 0.50)]),
-        ("25-75%", y[int(n * 0.25) : int(n * 0.75)]),
-        ("50-100%", y[int(n * 0.50) :]),
-    ]
+    windows = make_sliding_windows(y, sr, win_sec=2.2)
 
-    async def safe_solve(label: str, seg: np.ndarray, idx: int) -> tuple[dict | None, str | None]:
+    async def safe_solve(label: str, seg: np.ndarray) -> tuple[str, dict | None, str | None]:
         if len(seg) < int(sr * 0.5):
-            return None, "segment_too_short"
+            return label, None, "segment_too_short"
         wav = to_wav_bytes(seg, sr)
         try:
-            res, err = await asyncio.wait_for(query_shazam(wav, f"slot{idx+1}_{label}"), timeout=12.0)
-            if res:
-                await seed_ai_match(
-                    room_id=room_id,
-                    slot_index=idx,
-                    title=res["title"],
-                    artist=res["artist"],
-                    source=res["source"],
-                    confidence=res["confidence"],
-                )
-            return res, err
+            res, err = await asyncio.wait_for(query_shazam(wav, label), timeout=12.0)
+            return label, res, err
         except asyncio.TimeoutError:
-            print(f"[Shazam] slot{idx+1}_{label}: timeout_12s")
-            return None, "timeout_12s"
+            print(f"[Shazam] {label}: timeout_12s")
+            return label, None, "timeout_12s"
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
-            print(f"[Shazam] slot{idx+1}_{label} ERROR: {err}")
-            return None, err
+            print(f"[Shazam] {label} ERROR: {err}")
+            return label, None, err
 
     raw_results = await asyncio.gather(
-        safe_solve(windows[0][0], windows[0][1], 0),
-        safe_solve(windows[1][0], windows[1][1], 1),
-        safe_solve(windows[2][0], windows[2][1], 2),
+        *[safe_solve(label, seg) for label, seg in windows]
     )
 
-    matches = [
-        {
-            "slot_index": i,
-            "label": f"Song {i + 1}",
-            "match": raw_results[i][0],
-            "debug": raw_results[i][1],
-        }
-        for i in range(3)
-    ]
-    found_count = sum(1 for r, _ in raw_results if r is not None)
+    # Deduplicate tracks in chronological window order and assign to Song 1, 2, 3
+    seen = set()
+    unique_matches = []
+    first_debug = None
+    for label, res, err in raw_results:
+        if res:
+            key = (res["title"].strip().lower(), res["artist"].strip().lower())
+            if key not in seen:
+                seen.add(key)
+                unique_matches.append(res)
+        elif first_debug is None and err:
+            first_debug = f"{label}: {err}"
+
+    # Seed into Song 1, Song 2, Song 3 in order
+    slot_payload = []
+    for i in range(3):
+        m = unique_matches[i] if i < len(unique_matches) else None
+        if m:
+            await seed_ai_match(
+                room_id=room_id,
+                slot_index=i,
+                title=m["title"],
+                artist=m["artist"],
+                source=m["source"],
+                confidence=m["confidence"],
+            )
+        slot_payload.append(
+            {
+                "slot_index": i,
+                "label": f"Song {i + 1}",
+                "match": m,
+                "debug": None if m else first_debug,
+            }
+        )
+
+    found_count = len(unique_matches[:3])
     return {
         "status": "ok" if found_count > 0 else "no_match",
         "found_count": found_count,
-        "matches": matches,
+        "matches": slot_payload,
     }

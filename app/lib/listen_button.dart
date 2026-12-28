@@ -59,7 +59,7 @@ class _ListenButtonState extends State<ListenButton> {
     setState(() {
       _isRecording = false;
       _isSolving = true;
-      _statusText = 'Solving Song 1, 2 & 3 (overlapping 3s windows)...';
+      _statusText = 'Sweeping 4 sliding windows for Song 1, 2 & 3...';
     });
 
     if (recordedPath == null) {
@@ -84,7 +84,7 @@ class _ListenButtonState extends State<ListenButton> {
       final json = jsonDecode(body) as Map<String, dynamic>;
       final foundCount = json['found_count'] ?? 0;
       if (foundCount > 0) {
-        _finish('Found $foundCount/3 songs! Check all 3 tabs.');
+        _finish('Found $foundCount/3 unique songs! Check all 3 tabs.');
       } else {
         final matches = (json['matches'] as List<dynamic>? ?? []);
         final firstDebug = matches.isNotEmpty ? (matches[0]['debug'] ?? 'empty') : 'empty';
