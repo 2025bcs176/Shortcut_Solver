@@ -25,14 +25,12 @@ shazam = Shazam()
 
 
 def fast_preprocess(y: np.ndarray, sr: int = 16000) -> np.ndarray:
-    """Bandpass filter + peak normalization (<20ms on CPU)."""
     y_filt = sosfilt(SOS_FILTER, y)
     max_val = np.max(np.abs(y_filt))
     return y_filt / max_val if max_val > 0 else y_filt
 
 
 def time_stretch_fast(y: np.ndarray, rate: float) -> np.ndarray:
-    """Fast resampling-based speed shift (changes pitch + tempo together like a DJ)."""
     if rate == 1.0:
         return y
     indices = np.round(np.arange(0, len(y), rate)).astype(int)
@@ -63,6 +61,38 @@ async def query_shazam(wav_bytes: bytes, label: str) -> dict | None:
     return None
 
 
+async def solve_segment(y_seg: np.ndarray, sr: int, room_id: str, slot_index: int) -> dict | None:
+    if len(y_seg) < sr * 0.4:
+        return None
+    variants = {
+        "normal_1.0x": to_wav_bytes(time_stretch_fast(y_seg, 1.0), sr),
+        "slowed_0.85x": to_wav_bytes(time_stretch_fast(y_seg, 0.85), sr),
+        "fast_1.15x": to_wav_bytes(time_stretch_fast(y_seg, 1.15), sr),
+    }
+    tasks = [
+        asyncio.create_task(query_shazam(wav, name))
+        for name, wav in variants.items()
+    ]
+    best_match = None
+    for coro in asyncio.as_completed(tasks):
+        result = await coro
+        if result:
+            best_match = result
+            for t in tasks:
+                t.cancel()
+            break
+    if best_match:
+        await seed_ai_match(
+            room_id=room_id,
+            slot_index=slot_index,
+            title=best_match["title"],
+            artist=best_match["artist"],
+            source=best_match["source"],
+            confidence=best_match["confidence"],
+        )
+    return best_match
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -77,35 +107,34 @@ async def solve_shortcut(
     raw_bytes = await file.read()
     y, sr = librosa.load(io.BytesIO(raw_bytes), sr=16000, mono=True)
     y_clean = fast_preprocess(y, sr)
-
-    variants = {
-        "normal_1.0x": to_wav_bytes(time_stretch_fast(y_clean, 1.0), sr),
-        "slowed_0.85x": to_wav_bytes(time_stretch_fast(y_clean, 0.85), sr),
-        "fast_1.15x": to_wav_bytes(time_stretch_fast(y_clean, 1.15), sr),
-    }
-
-    tasks = [
-        asyncio.create_task(query_shazam(wav, name))
-        for name, wav in variants.items()
-    ]
-
-    best_match = None
-    for coro in asyncio.as_completed(tasks):
-        result = await coro
-        if result:
-            best_match = result
-            for t in tasks:
-                t.cancel()
-            break
-
-    if best_match:
-        await seed_ai_match(
-            room_id=room_id,
-            slot_index=slot_index,
-            title=best_match["title"],
-            artist=best_match["artist"],
-            source=best_match["source"],
-            confidence=best_match["confidence"],
-        )
-
+    best_match = await solve_segment(y_clean, sr, room_id, slot_index)
     return {"match": best_match, "status": "ok" if best_match else "no_match"}
+
+
+@app.post("/solve_all")
+async def solve_all_shortcut(
+    file: UploadFile = File(...),
+    room_id: str = Query(default="kiis_shortcut_live"),
+):
+    """Split one audio recording into 3 segments and solve all 3 songs in parallel."""
+    raw_bytes = await file.read()
+    y, sr = librosa.load(io.BytesIO(raw_bytes), sr=16000, mono=True)
+    y_clean = fast_preprocess(y, sr)
+
+    segments = np.array_split(y_clean, 3)
+    results = await asyncio.gather(
+        solve_segment(segments[0], sr, room_id, 0),
+        solve_segment(segments[1], sr, room_id, 1),
+        solve_segment(segments[2], sr, room_id, 2),
+    )
+
+    matches = [
+        {"slot_index": i, "label": f"Song {i + 1}", "match": results[i]}
+        for i in range(3)
+    ]
+    found_count = sum(1 for r in results if r is not None)
+    return {
+        "status": "ok" if found_count > 0 else "no_match",
+        "found_count": found_count,
+        "matches": matches,
+    }

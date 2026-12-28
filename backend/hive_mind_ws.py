@@ -13,7 +13,7 @@ class Candidate:
     id: str
     title: str
     artist: str
-    source: str = "human"  # 'local_fp' | 'shazamio' | 'acrcloud' | 'human'
+    source: str = "human"
     confidence: Optional[int] = None
     submitted_by: str = "anon"
     votes: Dict[str, int] = field(default_factory=dict)

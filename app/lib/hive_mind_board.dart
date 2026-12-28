@@ -208,7 +208,6 @@ class _HiveMindBoardState extends State<HiveMindBoard> {
               child: ListenButton(
                 httpBaseUrl: widget.socket.httpBaseUrl,
                 roomId: widget.socket.roomId,
-                slotIndex: _selectedSlot,
               ),
             ),
           ),
@@ -216,7 +215,7 @@ class _HiveMindBoardState extends State<HiveMindBoard> {
             child: slot.candidates.isEmpty
                 ? const Center(
                     child: Text(
-                      'Tap LISTEN & SOLVE above when the radio\nplays the clip, or post a guess below.',
+                      'Tap LISTEN & SOLVE ALL 3 SONGS above\nwhen the radio plays the mashup.',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Colors.white54),
                     ),

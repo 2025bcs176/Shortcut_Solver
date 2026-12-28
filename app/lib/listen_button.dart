@@ -9,13 +9,11 @@ import 'package:record/record.dart';
 class ListenButton extends StatefulWidget {
   final String httpBaseUrl;
   final String roomId;
-  final int slotIndex;
 
   const ListenButton({
     super.key,
     required this.httpBaseUrl,
     required this.roomId,
-    required this.slotIndex,
   });
 
   @override
@@ -28,7 +26,7 @@ class _ListenButtonState extends State<ListenButton> {
   bool _isSolving = false;
   String? _statusText;
 
-  Future<void> _listenAndSolve() async {
+  Future<void> _listenAndSolveAll() async {
     if (_isRecording || _isSolving) return;
 
     final hasPerm = await _recorder.hasPermission();
@@ -38,11 +36,11 @@ class _ListenButtonState extends State<ListenButton> {
     }
 
     final dir = await getTemporaryDirectory();
-    final path = '${dir.path}/shortcut_clip.wav';
+    final path = '${dir.path}/shortcut_all.wav';
 
     setState(() {
       _isRecording = true;
-      _statusText = 'Listening (4s)...';
+      _statusText = 'Listening to all 3 songs (6s)...';
     });
 
     await _recorder.start(
@@ -54,14 +52,14 @@ class _ListenButtonState extends State<ListenButton> {
       path: path,
     );
 
-    await Future.delayed(const Duration(seconds: 4));
+    await Future.delayed(const Duration(seconds: 6));
     final recordedPath = await _recorder.stop();
 
     if (!mounted) return;
     setState(() {
       _isRecording = false;
       _isSolving = true;
-      _statusText = 'Identifying Song ${widget.slotIndex + 1}...';
+      _statusText = 'Solving Song 1, 2 & 3 at once...';
     });
 
     if (recordedPath == null) {
@@ -71,23 +69,23 @@ class _ListenButtonState extends State<ListenButton> {
 
     try {
       final uri = Uri.parse(
-        '${widget.httpBaseUrl}/solve?room_id=${widget.roomId}&slot_index=${widget.slotIndex}',
+        '${widget.httpBaseUrl}/solve_all?room_id=${widget.roomId}',
       );
       final req = http.MultipartRequest('POST', uri)
         ..files.add(await http.MultipartFile.fromPath('file', recordedPath));
 
-      final streamed = await req.send().timeout(const Duration(seconds: 30));
+      final streamed = await req.send().timeout(const Duration(seconds: 40));
       final body = await streamed.stream.bytesToString();
       final json = jsonDecode(body) as Map<String, dynamic>;
 
-      if (json['status'] == 'ok' && json['match'] != null) {
-        final m = json['match'] as Map<String, dynamic>;
-        _finish('Found: ${m['title']} — ${m['artist']}');
+      final foundCount = json['found_count'] ?? 0;
+      if (foundCount > 0) {
+        _finish('Found $foundCount/3 songs! Check all 3 tabs.');
       } else {
-        _finish('No match found. Try closer to speaker!');
+        _finish('No matches found. Hold closer to the radio!');
       }
     } catch (e) {
-      _finish('Server busy or offline. Try again.');
+      _finish('No internet or server waking up. Try again.');
     } finally {
       try {
         File(recordedPath).deleteSync();
@@ -102,7 +100,7 @@ class _ListenButtonState extends State<ListenButton> {
       _statusText = msg;
     });
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 3)),
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 4)),
     );
   }
 
@@ -127,7 +125,7 @@ class _ListenButtonState extends State<ListenButton> {
       mainAxisSize: MainAxisSize.min,
       children: [
         ElevatedButton.icon(
-          onPressed: (_isRecording || _isSolving) ? null : _listenAndSolve,
+          onPressed: (_isRecording || _isSolving) ? null : _listenAndSolveAll,
           style: ElevatedButton.styleFrom(
             backgroundColor: color,
             disabledBackgroundColor: color.withOpacity(0.75),
@@ -149,10 +147,10 @@ class _ListenButtonState extends State<ListenButton> {
               : Icon(_isRecording ? Icons.hearing : Icons.mic),
           label: Text(
             _isRecording
-                ? 'LISTENING...'
+                ? 'LISTENING (6s)...'
                 : (_isSolving
-                    ? 'SOLVING...'
-                    : 'LISTEN & SOLVE SONG ${widget.slotIndex + 1}'),
+                    ? 'SOLVING ALL 3...'
+                    : 'LISTEN & SOLVE ALL 3 SONGS'),
             style: const TextStyle(fontWeight: FontWeight.bold),
           ),
         ),
