@@ -59,7 +59,7 @@ class _ListenButtonState extends State<ListenButton> {
     setState(() {
       _isRecording = false;
       _isSolving = true;
-      _statusText = 'Solving Song 1, 2 & 3 at once...';
+      _statusText = 'Solving Song 1, 2 & 3 (overlapping 3s windows)...';
     });
 
     if (recordedPath == null) {
@@ -86,7 +86,9 @@ class _ListenButtonState extends State<ListenButton> {
       if (foundCount > 0) {
         _finish('Found $foundCount/3 songs! Check all 3 tabs.');
       } else {
-        _finish('No matches found. Hold closer to the radio!');
+        final matches = (json['matches'] as List<dynamic>? ?? []);
+        final firstDebug = matches.isNotEmpty ? (matches[0]['debug'] ?? 'empty') : 'empty';
+        _finish('No match ($firstDebug)');
       }
     } catch (e) {
       _finish('Error: ${e.runtimeType}');
@@ -104,7 +106,7 @@ class _ListenButtonState extends State<ListenButton> {
       _statusText = msg;
     });
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 4)),
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 5)),
     );
   }
 

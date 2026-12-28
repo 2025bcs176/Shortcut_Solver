@@ -4,7 +4,6 @@ import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, File, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from scipy.signal import butter, sosfilt
 from shazamio import Shazam
 
 from hive_mind_ws import router as hive_mind_router, seed_ai_match
@@ -19,15 +18,7 @@ app.add_middleware(
 )
 app.include_router(hive_mind_router)
 
-SOS_FILTER = butter(4, [150, 4000], btype="bandpass", fs=16000, output="sos")
 shazam = Shazam()
-
-
-def fast_preprocess(y: np.ndarray, sr: int = 16000) -> np.ndarray:
-    """Bandpass filter + peak normalization (<20ms on CPU)."""
-    y_filt = sosfilt(SOS_FILTER, y)
-    max_val = np.max(np.abs(y_filt))
-    return y_filt / max_val if max_val > 0 else y_filt
 
 
 def to_wav_bytes(y: np.ndarray, sr: int = 16000) -> bytes:
@@ -36,21 +27,29 @@ def to_wav_bytes(y: np.ndarray, sr: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-async def query_shazam(wav_bytes: bytes, label: str = "1.0x") -> dict | None:
+async def query_shazam(wav_bytes: bytes, label: str = "raw") -> tuple[dict | None, str | None]:
+    """Return (match_dict, error_or_reason). Never silently swallows errors."""
     try:
         out = await shazam.recognize(wav_bytes)
         track = out.get("track")
         if track:
-            return {
-                "title": track.get("title", "Unknown"),
-                "artist": track.get("subtitle", "Unknown"),
-                "source": "shazamio",
-                "confidence": 90,
-                "variant": label,
-            }
-    except Exception:
-        pass
-    return None
+            return (
+                {
+                    "title": track.get("title", "Unknown"),
+                    "artist": track.get("subtitle", "Unknown"),
+                    "source": "shazamio",
+                    "confidence": 90,
+                    "variant": label,
+                },
+                None,
+            )
+        reason = f"empty_match (keys={list(out.keys())})"
+        print(f"[Shazam] {label}: {reason}")
+        return None, reason
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        print(f"[Shazam] {label} ERROR: {err}")
+        return None, err
 
 
 @app.get("/health")
@@ -64,17 +63,12 @@ async def solve_shortcut(
     room_id: str = Query(default="kiis_shortcut_live"),
     slot_index: int = Query(default=0, ge=0, le=2),
 ):
+    """Send raw uploaded audio directly to Shazam (no bandpass filter)."""
     raw_bytes = await file.read()
-    y, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
-    if y.ndim > 1:
-        y = y.mean(axis=1)
-    y_clean = fast_preprocess(y, sr)
-    wav = to_wav_bytes(y_clean, sr)
-
     try:
-        best_match = await asyncio.wait_for(query_shazam(wav, "1.0x"), timeout=12.0)
+        best_match, err = await asyncio.wait_for(query_shazam(raw_bytes, "full_raw"), timeout=15.0)
     except asyncio.TimeoutError:
-        best_match = None
+        best_match, err = None, "timeout_15s"
 
     if best_match:
         await seed_ai_match(
@@ -86,7 +80,11 @@ async def solve_shortcut(
             confidence=best_match["confidence"],
         )
 
-    return {"match": best_match, "status": "ok" if best_match else "no_match"}
+    return {
+        "match": best_match,
+        "status": "ok" if best_match else "no_match",
+        "debug": err,
+    }
 
 
 @app.post("/solve_all")
@@ -94,21 +92,25 @@ async def solve_all_shortcut(
     file: UploadFile = File(...),
     room_id: str = Query(default="kiis_shortcut_live"),
 ):
-    """Split one recording into 3 equal segments and run 3 parallel Shazam calls with 12s timeout."""
+    """Split audio into 3 overlapping windows (0-50%, 25-75%, 50-100%) and send raw WAV to Shazam."""
     raw_bytes = await file.read()
     y, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
     if y.ndim > 1:
         y = y.mean(axis=1)
-    y_clean = fast_preprocess(y, sr)
 
-    segments = np.array_split(y_clean, 3)
+    n = len(y)
+    windows = [
+        ("0-50%", y[: int(n * 0.50)]),
+        ("25-75%", y[int(n * 0.25) : int(n * 0.75)]),
+        ("50-100%", y[int(n * 0.50) :]),
+    ]
 
-    async def safe_solve(seg: np.ndarray, idx: int) -> dict | None:
-        if len(seg) < sr * 0.4:
-            return None
+    async def safe_solve(label: str, seg: np.ndarray, idx: int) -> tuple[dict | None, str | None]:
+        if len(seg) < int(sr * 0.5):
+            return None, "segment_too_short"
         wav = to_wav_bytes(seg, sr)
         try:
-            res = await asyncio.wait_for(query_shazam(wav, "1.0x"), timeout=12.0)
+            res, err = await asyncio.wait_for(query_shazam(wav, f"slot{idx+1}_{label}"), timeout=12.0)
             if res:
                 await seed_ai_match(
                     room_id=room_id,
@@ -118,21 +120,31 @@ async def solve_all_shortcut(
                     source=res["source"],
                     confidence=res["confidence"],
                 )
-            return res
-        except Exception:
-            return None
+            return res, err
+        except asyncio.TimeoutError:
+            print(f"[Shazam] slot{idx+1}_{label}: timeout_12s")
+            return None, "timeout_12s"
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            print(f"[Shazam] slot{idx+1}_{label} ERROR: {err}")
+            return None, err
 
-    results = await asyncio.gather(
-        safe_solve(segments[0], 0),
-        safe_solve(segments[1], 1),
-        safe_solve(segments[2], 2),
+    raw_results = await asyncio.gather(
+        safe_solve(windows[0][0], windows[0][1], 0),
+        safe_solve(windows[1][0], windows[1][1], 1),
+        safe_solve(windows[2][0], windows[2][1], 2),
     )
 
     matches = [
-        {"slot_index": i, "label": f"Song {i + 1}", "match": results[i]}
+        {
+            "slot_index": i,
+            "label": f"Song {i + 1}",
+            "match": raw_results[i][0],
+            "debug": raw_results[i][1],
+        }
         for i in range(3)
     ]
-    found_count = sum(1 for r in results if r is not None)
+    found_count = sum(1 for r, _ in raw_results if r is not None)
     return {
         "status": "ok" if found_count > 0 else "no_match",
         "found_count": found_count,
