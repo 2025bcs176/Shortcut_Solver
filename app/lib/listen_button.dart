@@ -59,7 +59,7 @@ class _ListenButtonState extends State<ListenButton> {
     setState(() {
       _isRecording = false;
       _isSolving = true;
-      _statusText = 'Sweeping 4 sliding windows for Song 1, 2 & 3...';
+      _statusText = 'Solving 3 overlapping 3.0s windows (max 2 parallel)...';
     });
 
     if (recordedPath == null) {
@@ -74,7 +74,7 @@ class _ListenButtonState extends State<ListenButton> {
       final req = http.MultipartRequest('POST', uri)
         ..files.add(await http.MultipartFile.fromPath('file', recordedPath));
 
-      final streamed = await req.send().timeout(const Duration(seconds: 40));
+      final streamed = await req.send().timeout(const Duration(seconds: 45));
       final body = await streamed.stream.bytesToString();
       if (streamed.statusCode != 200) {
         _finish('Server error ${streamed.statusCode}');

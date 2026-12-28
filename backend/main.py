@@ -19,6 +19,8 @@ app.add_middleware(
 app.include_router(hive_mind_router)
 
 shazam = Shazam()
+# Limit concurrent Shazam calls to 2 to avoid Render CPU throttling & rate-limits
+SHAZAM_SEM = asyncio.Semaphore(2)
 
 
 def to_wav_bytes(y: np.ndarray, sr: int = 16000) -> bytes:
@@ -52,16 +54,15 @@ async def query_shazam(wav_bytes: bytes, label: str = "raw") -> tuple[dict | Non
         return None, err
 
 
-def make_sliding_windows(y: np.ndarray, sr: int, win_sec: float = 2.2) -> list[tuple[str, np.ndarray]]:
-    """Create 4 overlapping 2.2s sliding windows across a ~6s recording to avoid crossing splices."""
+def make_sliding_windows(y: np.ndarray, sr: int, win_sec: float = 3.0) -> list[tuple[str, np.ndarray]]:
+    """Create 3 overlapping 3.0s sliding windows across a ~6s recording (0-3s, 1.5-4.5s, 3-6s)."""
     n = len(y)
     win_len = int(sr * win_sec)
     if n <= win_len:
         return [("0.0-end", y)]
 
-    # 4 evenly spaced start positions covering start to end
     max_start = n - win_len
-    starts = [int(max_start * i / 3) for i in range(4)]
+    starts = [0, max_start // 2, max_start]
     windows = []
     for i, s in enumerate(starts):
         e = min(n, s + win_len)
@@ -83,10 +84,11 @@ async def solve_shortcut(
 ):
     """Send raw uploaded audio directly to Shazam (no bandpass filter)."""
     raw_bytes = await file.read()
-    try:
-        best_match, err = await asyncio.wait_for(query_shazam(raw_bytes, "full_raw"), timeout=15.0)
-    except asyncio.TimeoutError:
-        best_match, err = None, "timeout_15s"
+    async with SHAZAM_SEM:
+        try:
+            best_match, err = await asyncio.wait_for(query_shazam(raw_bytes, "full_raw"), timeout=15.0)
+        except asyncio.TimeoutError:
+            best_match, err = None, "timeout_15s"
 
     if best_match:
         await seed_ai_match(
@@ -110,34 +112,34 @@ async def solve_all_shortcut(
     file: UploadFile = File(...),
     room_id: str = Query(default="kiis_shortcut_live"),
 ):
-    """Sweep 4 tighter 2.2s sliding windows in parallel, deduplicate matches, and fill Songs 1-3 in order."""
+    """Sweep 3 overlapping 3.0s windows with Semaphore(2) and 15s timeout, then deduplicate into Songs 1-3."""
     raw_bytes = await file.read()
     y, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
     if y.ndim > 1:
         y = y.mean(axis=1)
 
-    windows = make_sliding_windows(y, sr, win_sec=2.2)
+    windows = make_sliding_windows(y, sr, win_sec=3.0)
 
     async def safe_solve(label: str, seg: np.ndarray) -> tuple[str, dict | None, str | None]:
         if len(seg) < int(sr * 0.5):
             return label, None, "segment_too_short"
         wav = to_wav_bytes(seg, sr)
-        try:
-            res, err = await asyncio.wait_for(query_shazam(wav, label), timeout=12.0)
-            return label, res, err
-        except asyncio.TimeoutError:
-            print(f"[Shazam] {label}: timeout_12s")
-            return label, None, "timeout_12s"
-        except Exception as e:
-            err = f"{type(e).__name__}: {e}"
-            print(f"[Shazam] {label} ERROR: {err}")
-            return label, None, err
+        async with SHAZAM_SEM:
+            try:
+                res, err = await asyncio.wait_for(query_shazam(wav, label), timeout=15.0)
+                return label, res, err
+            except asyncio.TimeoutError:
+                print(f"[Shazam] {label}: timeout_15s")
+                return label, None, "timeout_15s"
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+                print(f"[Shazam] {label} ERROR: {err}")
+                return label, None, err
 
     raw_results = await asyncio.gather(
         *[safe_solve(label, seg) for label, seg in windows]
     )
 
-    # Deduplicate tracks in chronological window order and assign to Song 1, 2, 3
     seen = set()
     unique_matches = []
     first_debug = None
@@ -150,7 +152,6 @@ async def solve_all_shortcut(
         elif first_debug is None and err:
             first_debug = f"{label}: {err}"
 
-    # Seed into Song 1, Song 2, Song 3 in order
     slot_payload = []
     for i in range(3):
         m = unique_matches[i] if i < len(unique_matches) else None
